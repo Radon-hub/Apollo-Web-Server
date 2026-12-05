@@ -1,6 +1,6 @@
-package io.radon.timer;
+package io.radon.core.timer;
 
-import io.radon.eventloop.EventLoop;
+import io.radon.core.eventloop.EventLoop;
 
 import java.time.Duration;
 import java.util.Objects;

@@ -1,8 +1,8 @@
-package io.radon.eventloop;
+package io.radon.core.eventloop;
 
-import io.radon.Acceptor;
-import io.radon.ChannelHandler;
-import io.radon.timer.Timeouts;
+import io.radon.core.Acceptor;
+import io.radon.core.ChannelHandler;
+import io.radon.core.timer.Timeouts;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;

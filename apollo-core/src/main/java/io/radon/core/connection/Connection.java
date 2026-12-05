@@ -1,9 +1,10 @@
-package io.radon.connection;
+package io.radon.core.connection;
 
-import io.radon.*;
-import io.radon.eventloop.EventLoop;
-import io.radon.timer.Timeouts;
-import io.radon.timer.TimerHandle;
+import io.radon.core.BufferPool;
+import io.radon.core.ChannelHandler;
+import io.radon.core.eventloop.EventLoop;
+import io.radon.core.timer.Timeouts;
+import io.radon.core.timer.TimerHandle;
 
 import java.io.IOException;
 import java.net.SocketAddress;

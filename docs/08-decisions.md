@@ -119,6 +119,28 @@ enforced by tests.
 
 ---
 
+## ADR-009: Strict request parsing, stricter than the RFC requires
+
+**Status**: Proposed
+
+**Context**: RFC 9112 lets servers be lenient in several places. Most real-world request-smuggling
+and cache-poisoning attacks exploit exactly that leniency, especially when a proxy and a server
+disagree about where a request ends.
+
+**Decision**: Apollo rejects, with a 4xx and a closed connection, what the RFC allows it to tolerate:
+- bare CR or LF line endings, and leading blank lines before the request line
+- both Content-Length and Transfer-Encoding on one request, and conflicting or comma-listed Content-Lengths
+- more than one Host or Transfer-Encoding header, and Transfer-Encoding on HTTP/1.0
+- any Transfer-Encoding other than a lone `chunked` (a non-final or repeated chunked is 400, other codings 501)
+- obsolete line folding, whitespace before the header colon, and control characters in header values
+- userinfo (`user@`) in Host or absolute-form targets, fragments, non-ASCII bytes, and bad or NUL percent-encodings in the target
+
+**Consequences**: A few odd but legitimate clients may be rejected. Loosening any rule must be a
+deliberate, documented configuration change. Every rule has a test, and the tests are mutation-checked
+(each rule was deliberately broken once to prove a test fails).
+
+---
+
 ## Open decisions
 
 - Final project package and group id (placeholder: `io.apollo`)

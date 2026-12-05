@@ -1,6 +1,6 @@
-package io.radon.timer;
+package io.radon.core.timer;
 
-import io.radon.eventloop.EventLoop;
+import io.radon.core.eventloop.EventLoop;
 
 /**
  * Handle for a timer scheduled on an {@link EventLoop}. Like everything else owned by a loop, it

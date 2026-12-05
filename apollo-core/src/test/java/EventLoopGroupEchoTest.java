@@ -19,10 +19,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
-import io.radon.ChannelHandler;
-import io.radon.connection.Connection;
-import io.radon.eventloop.EventLoop;
-import io.radon.eventloop.EventLoopGroup;
+import io.radon.core.ChannelHandler;
+import io.radon.core.connection.Connection;
+import io.radon.core.eventloop.EventLoop;
+import io.radon.core.eventloop.EventLoopGroup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Timeout;

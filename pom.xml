@@ -13,6 +13,7 @@
 
     <modules>
         <module>apollo-core</module>
+        <module>apollo-http</module>
     </modules>
 
     <properties>

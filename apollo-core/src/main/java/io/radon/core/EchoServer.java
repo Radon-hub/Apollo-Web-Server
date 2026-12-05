@@ -1,6 +1,6 @@
-package io.radon;
+package io.radon.core;
 
-import io.radon.eventloop.EventLoopGroup;
+import io.radon.core.eventloop.EventLoopGroup;
 
 import java.net.InetSocketAddress;
 

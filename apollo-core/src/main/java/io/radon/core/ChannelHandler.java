@@ -1,7 +1,7 @@
-package io.radon;
+package io.radon.core;
 
-import io.radon.connection.Connection;
-import io.radon.eventloop.EventLoop;
+import io.radon.core.connection.Connection;
+import io.radon.core.eventloop.EventLoop;
 
 import java.nio.ByteBuffer;
 

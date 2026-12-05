@@ -1,4 +1,4 @@
-package io.radon;
+package io.radon.core;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;

@@ -8,11 +8,11 @@ import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
-import io.radon.ChannelHandler;
-import io.radon.connection.CloseReason;
-import io.radon.timer.Timeouts;
-import io.radon.connection.Connection;
-import io.radon.eventloop.EventLoopGroup;
+import io.radon.core.ChannelHandler;
+import io.radon.core.connection.CloseReason;
+import io.radon.core.timer.Timeouts;
+import io.radon.core.connection.Connection;
+import io.radon.core.eventloop.EventLoopGroup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

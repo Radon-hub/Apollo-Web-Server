@@ -6,7 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.ByteBuffer;
 
-import io.radon.BufferPool;
+import io.radon.core.BufferPool;
 import org.junit.jupiter.api.Test;
 
 class BufferPoolTest {

@@ -9,8 +9,8 @@ import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-import io.radon.timer.TimerHandle;
-import io.radon.timer.TimerWheel;
+import io.radon.core.timer.TimerHandle;
+import io.radon.core.timer.TimerWheel;
 import org.junit.jupiter.api.Test;
 
 /** Deterministic: time is a fake clock that only moves when the test says so. */
