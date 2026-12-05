@@ -1,8 +1,9 @@
 package io.radon.connection;
 
-import io.radon.BufferPool;
-import io.radon.ChannelHandler;
+import io.radon.*;
 import io.radon.eventloop.EventLoop;
+import io.radon.timer.Timeouts;
+import io.radon.timer.TimerHandle;
 
 import java.io.IOException;
 import java.net.SocketAddress;
@@ -18,6 +19,9 @@ import java.util.ArrayDeque;
  * <p>Backpressure: when unsent bytes exceed {@link #HIGH_WATERMARK} the connection becomes
  * unwritable and reading from the peer is paused; both resume once the backlog drops to
  * {@link #LOW_WATERMARK} or below.
+ *
+ * <p>Timeouts ({@link Timeouts}): an idle timer and a write-stall timer. Each uses one wheel timer
+ * that re-checks on expiry, so ordinary traffic only updates a timestamp and never touches the wheel.
  */
 public final class Connection {
 
@@ -31,20 +35,44 @@ public final class Connection {
     private final ChannelHandler handler;
     private final BufferPool pool;
     private final ArrayDeque<ByteBuffer> pendingWrites = new ArrayDeque<>();
+    private final long idleNanos;
+    private final long stallNanos;
+    private final Runnable idleCheck = this::checkIdle;
+    private final Runnable stallCheck = this::checkStall;
     private int pendingBytes;
     private boolean writable = true;
     private SelectionKey key;
     private boolean closed;
+    private CloseReason closeReason;
+    private long lastActivity; // last time bytes were read or written
+    private long lastWriteProgress; // last time the socket accepted any of our pending bytes
+    private TimerHandle idleTimer;
+    private TimerHandle stallTimer;
 
-    public Connection(SocketChannel channel, EventLoop loop, ChannelHandler handler) {
+    public Connection(SocketChannel channel, EventLoop loop, ChannelHandler handler, Timeouts timeouts) {
         this.channel = channel;
         this.loop = loop;
         this.handler = handler;
         this.pool = loop.pool();
+        this.idleNanos = timeouts.idleNanos();
+        this.stallNanos = timeouts.writeStallNanos();
+        this.lastActivity = loop.now();
     }
 
     public void attach(SelectionKey key) {
         this.key = key;
+    }
+
+    /** Arms the idle timer. Called once, right after registration. */
+    public void start() {
+        if (idleNanos > 0) {
+            idleTimer = loop.scheduleNanos(idleCheck, idleNanos);
+        }
+    }
+
+    /** Why this connection was closed, or null while it is open. Loop thread only. */
+    public CloseReason closeReason() {
+        return closeReason;
     }
 
     public EventLoop loop() {
@@ -97,7 +125,7 @@ public final class Connection {
         try {
             flush();
         } catch (IOException e) {
-            close();
+            close(CloseReason.IO_ERROR);
             return;
         }
         if (!closed && writable && pendingBytes > HIGH_WATERMARK) {
@@ -109,11 +137,17 @@ public final class Connection {
 
     /** Closes immediately and drops unsent data. Idempotent. Must be called on the owning loop. */
     public void close() {
+        close(CloseReason.APPLICATION);
+    }
+
+    public void close(CloseReason reason) {
         loop.assertInLoop();
         if (closed) {
             return;
         }
         closed = true;
+        closeReason = reason;
+        cancelTimers();
         if (key != null) {
             key.cancel();
         }
@@ -144,10 +178,10 @@ public final class Connection {
                 flush();
             }
         } catch (IOException e) {
-            close(); // resets and broken pipes are normal on the internet
+            close(CloseReason.IO_ERROR); // resets and broken pipes are normal on the internet
         } catch (RuntimeException e) {
             LOG.log(System.Logger.Level.WARNING, "handler failed, closing connection", e);
-            close();
+            close(CloseReason.HANDLER_ERROR);
         }
     }
 
@@ -156,26 +190,39 @@ public final class Connection {
         buf.clear();
         int n = channel.read(buf);
         if (n < 0) {
-            close();
+            close(CloseReason.PEER_CLOSED);
             return;
         }
         if (n == 0) {
             return;
         }
+        lastActivity = loop.now();
         buf.flip();
         handler.onRead(this, buf);
     }
 
     private void flush() throws IOException {
         ByteBuffer head;
+        int written = 0;
         while ((head = pendingWrites.peek()) != null) {
             int before = head.remaining();
             channel.write(head);
-            pendingBytes -= before - head.remaining();
+            int sent = before - head.remaining();
+            pendingBytes -= sent;
+            written += sent;
             if (head.hasRemaining()) {
                 break; // socket buffer full: wait for the selector to say writable
             }
             pool.release(pendingWrites.poll());
+        }
+        if (written > 0) {
+            lastActivity = loop.now();
+            lastWriteProgress = lastActivity;
+        }
+        if (pendingWrites.isEmpty()) {
+            cancelStallTimer();
+        } else {
+            armStallTimer();
         }
         boolean resumed = !writable && pendingBytes <= LOW_WATERMARK;
         if (resumed) {
@@ -193,5 +240,54 @@ public final class Connection {
         if (key.interestOps() != ops) {
             key.interestOps(ops);
         }
+    }
+
+    private void checkIdle() {
+        idleTimer = null;
+        if (closed) {
+            return;
+        }
+        long idleFor = loop.now() - lastActivity;
+        if (idleFor >= idleNanos) {
+            close(CloseReason.IDLE_TIMEOUT);
+        } else {
+            idleTimer = loop.scheduleNanos(idleCheck, idleNanos - idleFor); // traffic moved the deadline
+        }
+    }
+
+    /** Starts watching for a peer that stopped reading. Only runs while output is pending. */
+    private void armStallTimer() {
+        if (stallNanos > 0 && stallTimer == null) {
+            lastWriteProgress = loop.now();
+            stallTimer = loop.scheduleNanos(stallCheck, stallNanos);
+        }
+    }
+
+    private void cancelStallTimer() {
+        if (stallTimer != null) {
+            stallTimer.cancel();
+            stallTimer = null;
+        }
+    }
+
+    private void checkStall() {
+        stallTimer = null;
+        if (closed || pendingWrites.isEmpty()) {
+            return;
+        }
+        long stalledFor = loop.now() - lastWriteProgress;
+        if (stalledFor >= stallNanos) {
+            close(CloseReason.WRITE_STALL_TIMEOUT);
+        } else {
+            stallTimer = loop.scheduleNanos(stallCheck, stallNanos - stalledFor); // some bytes moved
+        }
+    }
+
+    private void cancelTimers() {
+        if (idleTimer != null) {
+            idleTimer.cancel();
+            idleTimer = null;
+        }
+        cancelStallTimer();
     }
 }

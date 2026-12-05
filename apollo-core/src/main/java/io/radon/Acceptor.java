@@ -2,6 +2,7 @@ package io.radon;
 
 import io.radon.eventloop.EventLoop;
 import io.radon.eventloop.EventLoopGroup;
+import io.radon.timer.Timeouts;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -23,13 +24,16 @@ public final class Acceptor implements Runnable {
 
     private final EventLoopGroup group;
     private final ChannelHandler handler;
+    private final Timeouts timeouts;
     private final ServerSocketChannel server;
     private final Thread thread;
     private long lastErrorLogNanos = System.nanoTime() - LOG_INTERVAL_NANOS;
 
-    public Acceptor(EventLoopGroup group, SocketAddress address, ChannelHandler handler) throws IOException {
+    public Acceptor(EventLoopGroup group, SocketAddress address, ChannelHandler handler, Timeouts timeouts)
+            throws IOException {
         this.group = group;
         this.handler = handler;
+        this.timeouts = timeouts;
         this.server = ServerSocketChannel.open();
         try {
             server.bind(address, BACKLOG);
@@ -69,7 +73,7 @@ public final class Acceptor implements Runnable {
         while (server.isOpen()) {
             try {
                 SocketChannel channel = server.accept();
-                group.next().adopt(channel, handler);
+                group.next().adopt(channel, handler, timeouts);
             } catch (ClosedChannelException e) {
                 return; // close() was called
             } catch (IOException e) {

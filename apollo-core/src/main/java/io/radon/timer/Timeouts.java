@@ -1,4 +1,4 @@
-package io.radon;
+package io.radon.timer;
 
 import io.radon.eventloop.EventLoop;
 
@@ -27,11 +27,11 @@ public record Timeouts(Duration idle, Duration writeStall) {
         }
     }
 
-    long idleNanos() {
+    public long idleNanos() {
         return idle.toNanos();
     }
 
-    long writeStallNanos() {
+    public long writeStallNanos() {
         return writeStall.toNanos();
     }
 }

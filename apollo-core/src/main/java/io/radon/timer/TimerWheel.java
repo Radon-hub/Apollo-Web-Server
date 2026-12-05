@@ -1,4 +1,4 @@
-package io.radon;
+package io.radon.timer;
 
 import java.util.ArrayList;
 import java.util.function.LongSupplier;
@@ -12,7 +12,7 @@ import java.util.function.LongSupplier;
  * <p>Precision: a timer never fires early and fires at most one tick late. Not thread-safe: it is
  * driven by exactly one event loop.
  */
-final class TimerWheel {
+public final class TimerWheel {
 
     private static final System.Logger LOG = System.getLogger(TimerWheel.class.getName());
     private static final long MAX_DELAY_NANOS = Long.MAX_VALUE / 4;
@@ -27,7 +27,7 @@ final class TimerWheel {
     private long tick; // ticks fully processed so far
     private int pending;
 
-    TimerWheel(long tickNanos, int wheelSize, LongSupplier clock, Runnable ownerCheck) {
+    public TimerWheel(long tickNanos, int wheelSize, LongSupplier clock, Runnable ownerCheck) {
         if (tickNanos < 1 || wheelSize < 1 || Integer.bitCount(wheelSize) != 1) {
             throw new IllegalArgumentException("tick must be positive and wheel size a power of two");
         }
@@ -40,7 +40,7 @@ final class TimerWheel {
     }
 
     /** Runs {@code task} once, no earlier than {@code delayNanos} from now. */
-    TimerHandle schedule(Runnable task, long delayNanos) {
+    public TimerHandle schedule(Runnable task, long delayNanos) {
         ownerCheck.run();
         long now = clock.getAsLong();
         fastForwardIfEmpty(now);
@@ -55,7 +55,7 @@ final class TimerWheel {
         return handle;
     }
 
-    boolean cancel(TimerHandle handle) {
+    public boolean cancel(TimerHandle handle) {
         ownerCheck.run();
         if (handle.state == TimerHandle.PENDING) {
             unlink(handle);
@@ -71,7 +71,7 @@ final class TimerWheel {
     }
 
     /** Runs every timer whose tick has been reached at {@code now}. */
-    void advance(long now) {
+    public void advance(long now) {
         while (true) {
             if (pending == 0) {
                 fastForwardIfEmpty(now);
@@ -87,15 +87,15 @@ final class TimerWheel {
     }
 
     /** Nanoseconds until the next tick boundary: how long the loop may sleep. */
-    long nanosUntilNextTick(long now) {
+    public long nanosUntilNextTick(long now) {
         return Math.max(0, start + (tick + 1) * tickNanos - now);
     }
 
-    boolean isEmpty() {
+    public boolean isEmpty() {
         return pending == 0;
     }
 
-    int pending() {
+    public int pending() {
         return pending;
     }
 

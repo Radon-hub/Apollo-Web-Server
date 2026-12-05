@@ -1,9 +1,11 @@
 package io.radon.eventloop;
 
-import io.radon.Acceptor;
-import io.radon.BufferPool;
-import io.radon.ChannelHandler;
+import io.radon.*;
+import io.radon.connection.CloseReason;
 import io.radon.connection.Connection;
+import io.radon.timer.Timeouts;
+import io.radon.timer.TimerHandle;
+import io.radon.timer.TimerWheel;
 
 import java.io.IOException;
 import java.net.StandardSocketOptions;
@@ -19,13 +21,15 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A single thread that waits for socket readiness and drives every connection it owns.
  *
  * <p>Loops are created and started by an {@link EventLoopGroup}; the {@link Acceptor} hands them
- * new sockets. A connection stays on the loop that adopted it for its whole life.
+ * new sockets. A connection stays on the loop that adopted it for its whole life. Each loop also
+ * owns a timer wheel, advanced from the loop's own pass, so timeouts need no extra thread.
  */
 public final class EventLoop implements Executor {
 
@@ -34,6 +38,8 @@ public final class EventLoop implements Executor {
     private static final int READ_BUFFER_SIZE = 64 * 1024;
     private static final int SLAB_SIZE = 16 * 1024;
     private static final int MAX_POOLED_SLABS = 256; // up to 4 MB retained per loop
+    private static final long TICK_NANOS = 100_000_000L; // timer precision: 100 ms
+    private static final int WHEEL_SIZE = 512; // one rotation covers about 51 s
     private static final long STOP_WAIT_MILLIS = 5_000;
 
     private final Selector selector;
@@ -42,11 +48,16 @@ public final class EventLoop implements Executor {
     // One read buffer per loop, not per connection: handlers must consume data during onRead.
     private final ByteBuffer sharedReadBuffer = ByteBuffer.allocateDirect(READ_BUFFER_SIZE);
     private final BufferPool pool = new BufferPool(SLAB_SIZE, MAX_POOLED_SLABS);
+    private final TimerWheel timers;
+    // Time of the current loop pass, taken once after select() returns. Cheaper than calling
+    // System.nanoTime() on every read and write, and consistent within a pass. Loop thread only.
+    private long now = System.nanoTime();
     private volatile boolean stopRequested;
 
     EventLoop() throws IOException {
         this.selector = Selector.open();
         this.thread = new Thread(this::run, "apollo-loop-" + IDS.incrementAndGet());
+        this.timers = new TimerWheel(TICK_NANOS, WHEEL_SIZE, System::nanoTime, this::assertInLoop);
     }
 
     void start() {
@@ -54,24 +65,31 @@ public final class EventLoop implements Executor {
     }
 
     /** Takes ownership of an accepted socket and registers it on this loop's thread. */
-    public void adopt(SocketChannel channel, ChannelHandler handler) {
+    public void adopt(SocketChannel channel, ChannelHandler handler, Timeouts timeouts) {
         execute(() -> {
             Connection connection = null;
             try {
                 channel.configureBlocking(false);
                 channel.setOption(StandardSocketOptions.TCP_NODELAY, true);
-                connection = new Connection(channel, this, handler);
+                connection = new Connection(channel, this, handler, timeouts);
                 connection.attach(channel.register(selector, SelectionKey.OP_READ, connection));
+                connection.start();
                 handler.onOpen(connection);
-            } catch (IOException | RuntimeException e) {
+            } catch (IOException e) {
+                abandon(connection, channel, CloseReason.IO_ERROR);
+            } catch (RuntimeException e) {
                 // includes ClosedSelectorException when the loop is already shutting down
-                if (connection != null) {
-                    connection.close();
-                } else {
-                    closeQuietly(channel);
-                }
+                abandon(connection, channel, CloseReason.HANDLER_ERROR);
             }
         });
+    }
+
+    private static void abandon(Connection connection, SocketChannel channel, CloseReason reason) {
+        if (connection != null) {
+            connection.close(reason);
+        } else {
+            closeQuietly(channel);
+        }
     }
 
     /** Runs a task on the loop thread. Safe to call from any thread. */
@@ -81,6 +99,19 @@ public final class EventLoop implements Executor {
         if (!inLoop()) {
             selector.wakeup();
         }
+    }
+
+    /**
+     * Runs {@code task} on this loop once, no earlier than {@code delay} from now and at most one
+     * timer tick (100 ms) later. O(1). Loop thread only; use {@link #execute} to get onto the loop first.
+     */
+    public TimerHandle schedule(Runnable task, long delay, TimeUnit unit) {
+        assertInLoop();
+        return timers.schedule(task, unit.toNanos(delay));
+    }
+
+    public TimerHandle scheduleNanos(Runnable task, long delayNanos) {
+        return timers.schedule(task, delayNanos);
     }
 
     public boolean inLoop() {
@@ -100,6 +131,16 @@ public final class EventLoop implements Executor {
     /** The loop's buffer pool. Only use it from the loop thread. */
     public BufferPool pool() {
         return pool;
+    }
+
+    /** Start time of the current pass in {@link System#nanoTime()} units. Loop thread only. */
+    public long now() {
+        return now;
+    }
+
+    /** Timers scheduled and not yet fired or canceled. Loop thread only. */
+    public int pendingTimers() {
+        return timers.pending();
     }
 
     void requestStop() {
@@ -132,9 +173,11 @@ public final class EventLoop implements Executor {
     private void run() {
         try {
             while (!stopRequested) {
-                selector.select();
+                selectUntilNextTick();
+                now = System.nanoTime();
                 processReadyKeys();
                 runTasks();
+                timers.advance(now);
             }
         } catch (IOException | RuntimeException e) {
             LOG.log(System.Logger.Level.ERROR, "event loop failed", e);
@@ -142,6 +185,17 @@ public final class EventLoop implements Executor {
             closeEverything();
             runTasks(); // late adopt() tasks see a closed selector and close their sockets
         }
+    }
+
+    /** Sleeps until I/O arrives, a task is submitted, or the timer wheel needs its next tick. */
+    private void selectUntilNextTick() throws IOException {
+        if (timers.isEmpty()) {
+            selector.select(); // nothing scheduled: block until woken
+            return;
+        }
+        long nanos = timers.nanosUntilNextTick(System.nanoTime());
+        long millis = (nanos + 999_999) / 1_000_000;
+        selector.select(Math.max(1, millis)); // select(0) would block forever
     }
 
     private void processReadyKeys() {
@@ -154,7 +208,7 @@ public final class EventLoop implements Executor {
                     connection.handleReady();
                 }
             } catch (CancelledKeyException ignored) {
-                // connection closed while we were processing this pass
+                // the connection closed while we were processing this pass
             }
         }
     }
@@ -173,7 +227,7 @@ public final class EventLoop implements Executor {
     private void closeEverything() {
         for (SelectionKey key : new ArrayList<>(selector.keys())) {
             if (key.attachment() instanceof Connection connection) {
-                connection.close();
+                connection.close(CloseReason.SHUTDOWN);
             }
         }
         try {

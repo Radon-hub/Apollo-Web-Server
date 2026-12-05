@@ -2,6 +2,7 @@ package io.radon.eventloop;
 
 import io.radon.Acceptor;
 import io.radon.ChannelHandler;
+import io.radon.timer.Timeouts;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -51,12 +52,19 @@ public final class EventLoopGroup {
         loops.forEach(EventLoop::start);
     }
 
+    /** Like {@link #listen(SocketAddress, ChannelHandler, Timeouts)} with {@link Timeouts#DEFAULT}. */
+    public InetSocketAddress listen(SocketAddress address, ChannelHandler handler) throws IOException {
+        return listen(address, handler, Timeouts.DEFAULT);
+    }
+
     /**
      * Starts accepting connections on {@code address}; each accepted connection is assigned to a
-     * loop and reported to {@code handler}. Returns the bound address (useful with port 0).
+     * loop, governed by {@code timeouts}, and reported to {@code handler}. Returns the bound
+     * address (useful with port 0).
      */
-    public InetSocketAddress listen(SocketAddress address, ChannelHandler handler) throws IOException {
-        Acceptor acceptor = new Acceptor(this, address, handler);
+    public InetSocketAddress listen(SocketAddress address, ChannelHandler handler, Timeouts timeouts)
+            throws IOException {
+        Acceptor acceptor = new Acceptor(this, address, handler, timeouts);
         acceptors.add(acceptor);
         acceptor.start();
         return acceptor.localAddress();
@@ -81,8 +89,18 @@ public final class EventLoopGroup {
         return total;
     }
 
+    /** Timers pending across all loops. Diagnostic for tests; becomes a metric later. */
+    public int pendingTimers() {
+        int total = 0;
+        for (EventLoop loop : loops) {
+            total += CompletableFuture.supplyAsync(loop::pendingTimers, loop).join();
+        }
+        return total;
+    }
+
     /** Round-robin assignment. Later strategies (least connections) plug in here. */
     public EventLoop next() {
         return loops.get(Math.floorMod(counter.getAndIncrement(), loops.size()));
     }
 }
+

@@ -1,6 +1,6 @@
-package io.radon;
+package io.radon.connection;
 
-import io.radon.connection.Connection;
+import io.radon.timer.Timeouts;
 
 /** Why a connection was closed; available from {@link Connection#closeReason()} in {@code onClose}. */
 public enum CloseReason {

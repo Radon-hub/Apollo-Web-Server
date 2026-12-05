@@ -1,4 +1,4 @@
-package io.radon;
+package io.radon.timer;
 
 import io.radon.eventloop.EventLoop;
 
@@ -9,7 +9,7 @@ import io.radon.eventloop.EventLoop;
 public final class TimerHandle {
 
     static final int PENDING = 0;
-    static final int EXPIRING = 1; // due; will run unless cancelled before its turn in the same tick
+    static final int EXPIRING = 1; // due; will run unless canceled before its turn in the same tick
     static final int EXPIRED = 2;
     static final int CANCELLED = 3;
 
