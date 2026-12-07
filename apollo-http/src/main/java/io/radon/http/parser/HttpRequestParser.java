@@ -1,8 +1,7 @@
 package io.radon.http.parser;
 
-import io.radon.http.BodyKind;
-import io.radon.http.HttpLimits;
-import org.apache.http.HttpVersion;
+import io.radon.http.domain.HttpRequest;
+import io.radon.http.domain.HttpVersion;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -24,7 +23,7 @@ import java.util.Arrays;
  *
  * <p>One instance serves one connection: call {@link #reset()} after each request. Not thread-safe.
  */
-public final class HttpRequestParser {
+public final class HttpRequestParser implements HttpRequest {
 
     /** Outcome of {@link #parse}. */
     public enum Result {
@@ -43,7 +42,7 @@ public final class HttpRequestParser {
     private static final int MAX_METHOD_LENGTH = 32;
     private static final int HEADER_FIELDS = 4; // nameStart, nameLength, valueStart, valueLength
 
-    private static final boolean[] TOKEN = new boolean[256];
+    private static final boolean[] TOKEN = HttpChars.TOKEN;
     private static final boolean[] REG_NAME = new boolean[256];
     private static final String[] KNOWN_METHODS = {
             "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "CONNECT", "TRACE"
@@ -51,17 +50,11 @@ public final class HttpRequestParser {
 
     static {
         for (int c = 'a'; c <= 'z'; c++) {
-            TOKEN[c] = true;
-            TOKEN[c - 32] = true;
             REG_NAME[c] = true;
             REG_NAME[c - 32] = true;
         }
         for (int c = '0'; c <= '9'; c++) {
-            TOKEN[c] = true;
             REG_NAME[c] = true;
-        }
-        for (char c : "!#$%&'*+-.^_`|~".toCharArray()) {
-            TOKEN[c] = true;
         }
         for (char c : "-._~%!$&'()*+,;=".toCharArray()) {
             REG_NAME[c] = true;
@@ -91,6 +84,8 @@ public final class HttpRequestParser {
     private int transferEncodingCount;
     private int transferEncodingStart;
     private int transferEncodingLength;
+    private boolean connectionClose;
+    private boolean connectionKeepAlive;
     private BodyKind bodyKind = BodyKind.NONE;
 
     private int errorStatus;
@@ -151,6 +146,8 @@ public final class HttpRequestParser {
         hostCount = 0;
         contentLength = -1;
         transferEncodingCount = 0;
+        connectionClose = false;
+        connectionKeepAlive = false;
         bodyKind = BodyKind.NONE;
         errorStatus = 0;
         errorReason = null;
@@ -370,6 +367,8 @@ public final class HttpRequestParser {
             }
             transferEncodingStart = valueStart;
             transferEncodingLength = valueEnd - valueStart;
+        } else if (nameLength == 10 && nameEquals(start, nameLength, "connection")) {
+            scanConnectionTokens(valueStart, valueEnd);
         }
         if (headers.length < (headerCount + 1) * HEADER_FIELDS) {
             headers = Arrays.copyOf(headers, headers.length * 2);
@@ -541,6 +540,18 @@ public final class HttpRequestParser {
         return index < 0 ? null : headerValue(index);
     }
 
+    /**
+     * Whether the connection may be reused after this request: HTTP/1.1 unless "Connection: close",
+     * HTTP/1.0 only with "Connection: keep-alive". "close" wins if both appear.
+     */
+    public boolean keepAlive() {
+        requireComplete();
+        if (connectionClose) {
+            return false;
+        }
+        return version == HttpVersion.HTTP_1_1 || connectionKeepAlive;
+    }
+
     public BodyKind bodyKind() {
         requireComplete();
         return bodyKind;
@@ -553,6 +564,32 @@ public final class HttpRequestParser {
     }
 
     // ----------------------------------------------------------------- helpers
+
+    /** Looks for the "close" and "keep-alive" tokens in a comma-separated Connection value. */
+    private void scanConnectionTokens(int start, int end) {
+        int i = start;
+        while (i <= end) {
+            int comma = indexOf(',', i, end);
+            int tokenEnd = comma < 0 ? end : comma;
+            int s = i;
+            while (s < tokenEnd && (buf[s] == ' ' || buf[s] == '\t')) {
+                s++;
+            }
+            int e = tokenEnd;
+            while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t')) {
+                e--;
+            }
+            if (e - s == 5 && matchesIgnoreCase(s, e, "close")) {
+                connectionClose = true;
+            } else if (e - s == 10 && matchesIgnoreCase(s, e, "keep-alive")) {
+                connectionKeepAlive = true;
+            }
+            if (comma < 0) {
+                break;
+            }
+            i = comma + 1;
+        }
+    }
 
     private boolean fail(int status, String reason) {
         state = State.ERROR;

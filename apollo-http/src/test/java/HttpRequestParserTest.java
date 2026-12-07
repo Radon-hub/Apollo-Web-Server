@@ -7,8 +7,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
-import io.radon.http.BodyKind;
-import io.radon.http.HttpLimits;
+import io.radon.http.parser.BodyKind;
+import io.radon.http.parser.HttpLimits;
 import io.radon.http.parser.HttpRequestParser;
 import org.apache.http.HttpVersion;
 import org.junit.jupiter.api.Test;

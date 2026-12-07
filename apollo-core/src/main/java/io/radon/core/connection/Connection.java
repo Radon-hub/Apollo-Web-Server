@@ -45,6 +45,8 @@ public final class Connection {
     private SelectionKey key;
     private boolean closed;
     private CloseReason closeReason;
+    private boolean closeWhenFlushed;
+    private Object userData;
     private long lastActivity; // last time bytes were read or written
     private long lastWriteProgress; // last time the socket accepted any of our pending bytes
     private TimerHandle idleTimer;
@@ -86,6 +88,15 @@ public final class Connection {
         } catch (IOException e) {
             return null;
         }
+    }
+
+    /** Per-connection state owned by the handler (for example a protocol session). Loop thread only. */
+    public Object userData() {
+        return userData;
+    }
+
+    public void userData(Object userData) {
+        this.userData = userData;
     }
 
     /** False while unsent data is above the high watermark. Loop thread only. */
@@ -133,6 +144,24 @@ public final class Connection {
             writable = false;
             updateInterest();
             handler.onWritabilityChanged(this);
+        }
+    }
+
+    /**
+     * Closes the connection once everything already written has been sent. Reading stops at once.
+     * Use this for a final response such as an error: {@link #close()} would drop it. The idle and
+     * write-stall timeouts still apply, so a peer that never reads cannot keep the connection open.
+     */
+    public void closeAfterWrite() {
+        loop.assertInLoop();
+        if (closed) {
+            return;
+        }
+        closeWhenFlushed = true;
+        if (pendingWrites.isEmpty()) {
+            close(CloseReason.APPLICATION);
+        } else {
+            updateInterest();
         }
     }
 
@@ -187,6 +216,9 @@ public final class Connection {
     }
 
     private void read() throws IOException {
+        if (closeWhenFlushed) {
+            return;
+        }
         ByteBuffer buf = loop.sharedReadBuffer();
         buf.clear();
         int n = channel.read(buf);
@@ -233,11 +265,14 @@ public final class Connection {
         if (resumed) {
             handler.onWritabilityChanged(this);
         }
+        if (closeWhenFlushed && !closed && pendingWrites.isEmpty()) {
+            close(CloseReason.APPLICATION);
+        }
     }
 
     /** Read interest while writable; write interest while output is pending. */
     private void updateInterest() {
-        int ops = (writable ? SelectionKey.OP_READ : 0) | (pendingWrites.isEmpty() ? 0 : SelectionKey.OP_WRITE);
+        int ops = (writable && !closeWhenFlushed ? SelectionKey.OP_READ : 0) | (pendingWrites.isEmpty() ? 0 : SelectionKey.OP_WRITE);
         if (key.interestOps() != ops) {
             key.interestOps(ops);
         }
