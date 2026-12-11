@@ -1,5 +1,9 @@
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import io.radon.http.domain.HttpVersion;
+import io.radon.http.parser.BodyKind;
+import io.radon.http.parser.HttpLimits;
+import io.radon.http.parser.HttpRequestParser;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -7,12 +11,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
-import io.radon.http.parser.BodyKind;
-import io.radon.http.parser.HttpLimits;
-import io.radon.http.parser.HttpRequestParser;
-import org.apache.http.HttpVersion;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @Timeout(60)
 class HttpRequestParserTest {

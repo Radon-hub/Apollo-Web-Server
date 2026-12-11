@@ -1,5 +1,6 @@
 package io.radon.http.parser;
 
+
 import io.radon.http.domain.HttpRequest;
 import io.radon.http.domain.HttpVersion;
 
@@ -40,6 +41,7 @@ public final class HttpRequestParser implements HttpRequest {
     private static final int INITIAL_CAPACITY = 512;
     private static final int SHRINK_THRESHOLD = 4096;
     private static final int MAX_METHOD_LENGTH = 32;
+    private static final ByteBuffer NO_BODY = ByteBuffer.allocate(0).asReadOnlyBuffer();
     private static final int HEADER_FIELDS = 4; // nameStart, nameLength, valueStart, valueLength
 
     private static final boolean[] TOKEN = HttpChars.TOKEN;
@@ -87,6 +89,7 @@ public final class HttpRequestParser implements HttpRequest {
     private boolean connectionClose;
     private boolean connectionKeepAlive;
     private BodyKind bodyKind = BodyKind.NONE;
+    private ByteBuffer body = NO_BODY;
 
     private int errorStatus;
     private String errorReason;
@@ -149,6 +152,7 @@ public final class HttpRequestParser implements HttpRequest {
         connectionClose = false;
         connectionKeepAlive = false;
         bodyKind = BodyKind.NONE;
+        body = NO_BODY;
         errorStatus = 0;
         errorReason = null;
         if (buf.length > SHRINK_THRESHOLD) {
@@ -550,6 +554,18 @@ public final class HttpRequestParser implements HttpRequest {
             return false;
         }
         return version == HttpVersion.HTTP_1_1 || connectionKeepAlive;
+    }
+
+    /**
+     * Attaches the decoded body for the handler. Called by the connection handler once the body is complete.
+     */
+    void body(ByteBuffer body) {
+        this.body = body;
+    }
+
+    public ByteBuffer body() {
+        requireComplete();
+        return body.duplicate(); // a fresh read-only view each time; the duplicate of a read-only buffer is read-only
     }
 
     public BodyKind bodyKind() {

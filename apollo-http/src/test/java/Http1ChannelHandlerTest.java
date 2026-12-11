@@ -1,5 +1,11 @@
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import io.radon.core.eventloop.EventLoopGroup;
+import io.radon.http.parser.Http1ChannelHandler;
+import io.radon.http.parser.Http1Config;
+import io.radon.http.parser.HttpHandler;
+import io.radon.http.parser.HttpLimits;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -15,14 +21,8 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 
-import io.radon.core.eventloop.EventLoopGroup;
-import io.radon.http.parser.Http1ChannelHandler;
-import io.radon.http.parser.Http1Config;
-import io.radon.http.parser.HttpHandler;
-import io.radon.http.parser.HttpLimits;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Real sockets against a real server: what a client actually sees on the wire. */
 @Timeout(120)
@@ -40,27 +40,8 @@ class Http1ChannelHandlerTest {
         }
     }
 
-    private InetSocketAddress start(Http1Config config) throws Exception {
-        group = new EventLoopGroup(2);
-        group.start();
-        HttpHandler handler = (request, response) -> {
-            String target = request.target();
-            seen.add(target);
-            if (target.equals("/boom")) {
-                throw new IllegalStateException("handler failure with secret details");
-            }
-            if (target.startsWith("/big")) {
-                int at = target.indexOf("n=");
-                if (at >= 0) {
-                    response.header("X-Index", target.substring(at + 2));
-                }
-                response.body(BIG);
-            } else {
-                response.text(target.equals("/") ? "hello\n" : target);
-            }
-        };
-        return group.listen(new InetSocketAddress("127.0.0.1", 0), new Http1ChannelHandler(handler, config));
-    }
+    private static final Http1Config SMALL_BODIES = new Http1Config(
+            new HttpLimits(8 * 1024, 16 * 1024, 100, 1_000), Duration.ofSeconds(10), Duration.ofSeconds(30), 100);
 
     private InetSocketAddress start() throws Exception {
         return start(Http1Config.DEFAULT);
@@ -234,21 +215,8 @@ class Http1ChannelHandlerTest {
             assertEquals("/next", read(in).bodyText());
         }
     }
-
-    @Test
-    void closesAfterTheConfiguredNumberOfRequests() throws Exception {
-        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofSeconds(10), 3));
-        try (Socket socket = connect(address)) {
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, get("/1"));
-            assertTrue(!read(in).headers().containsKey("connection"));
-            send(socket, get("/2"));
-            assertTrue(!read(in).headers().containsKey("connection"));
-            send(socket, get("/3"));
-            assertEquals("close", read(in).headers().get("connection"));
-            assertClosedByServer(in);
-        }
-    }
+    private static final Http1Config QUICK_BODY_TIMEOUT =
+            new Http1Config(HttpLimits.DEFAULT, Duration.ofSeconds(10), Duration.ofMillis(500), 100);
 
     // ------------------------------------------------------------------- errors
 
@@ -282,17 +250,6 @@ class Http1ChannelHandlerTest {
     }
 
     @Test
-    void chunkedRequestBodiesAreRefusedUntilBodyDecodingExists() throws Exception {
-        InetSocketAddress address = start();
-        try (Socket socket = connect(address)) {
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
-            assertEquals("HTTP/1.1 501 Not Implemented", read(in).statusLine());
-            assertClosedByServer(in);
-        }
-    }
-
-    @Test
     void aFailingHandlerGivesAGenericErrorAndCloses() throws Exception {
         InetSocketAddress address = start();
         try (Socket socket = connect(address)) {
@@ -309,112 +266,45 @@ class Http1ChannelHandlerTest {
 
     // ---------------------------------------------------------- request smuggling
 
-    @Test
-    void aRequestBodyIsSkippedAndNeverInterpretedAsARequest() throws Exception {
-        InetSocketAddress address = start();
-        String hidden = get("/evil");
-        try (Socket socket = connect(address)) {
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, "POST /post HTTP/1.1\r\nHost: a\r\nContent-Length: " + hidden.length() + "\r\n\r\n"
-                    + hidden + get("/after"));
-
-            assertEquals("/post", read(in).bodyText());
-            assertEquals("/after", read(in).bodyText());
-        }
-        assertEquals(List.of("/post", "/after"), seen, "the request hidden in the body must never run");
-    }
-
-    @Test
-    void aBodyArrivingInPiecesIsStillSkippedExactly() throws Exception {
-        InetSocketAddress address = start();
-        String hidden = get("/evil");
-        try (Socket socket = connect(address)) {
-            socket.setTcpNoDelay(true);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, "POST /post HTTP/1.1\r\nHost: a\r\nContent-Length: " + hidden.length() + "\r\n\r\n");
-            assertEquals("/post", read(in).bodyText()); // answered before the body even arrives
-            send(socket, hidden.substring(0, 10));
-            Thread.sleep(100);
-            send(socket, hidden.substring(10) + get("/after"));
-
-            assertEquals("/after", read(in).bodyText());
-        }
-        assertEquals(List.of("/post", "/after"), seen);
-    }
-
     // ------------------------------------------------------------------ slowloris
 
-    @Test
-    void aHeadThatNeverFinishesGets408() throws Exception {
-        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(400), 100));
-        try (Socket socket = connect(address)) {
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            long start = System.nanoTime();
-            send(socket, "GET / HTTP/1.1\r\nHo"); // and then silence
-
-            Response response = read(in);
-
-            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
-            assertEquals("HTTP/1.1 408 Request Timeout", response.statusLine());
-            assertTrue(elapsedMillis >= 350, "timed out too early: " + elapsedMillis);
-            assertTrue(elapsedMillis < 3_000, "timed out too late: " + elapsedMillis);
-            assertClosedByServer(in);
-        }
+    private static String post(String path, String body) {
+        return "POST " + path + " HTTP/1.1\r\nHost: a\r\nContent-Length: "
+                + body.getBytes(StandardCharsets.ISO_8859_1).length + "\r\n\r\n" + body;
     }
 
-    @Test
-    void dribblingBytesDoesNotKeepAnUnfinishedHeadAlive() throws Exception {
-        // The core's idle timeout never fires here because bytes keep arriving: only the
-        // header-read timeout stops this attack.
-        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(500), 100));
-        try (Socket socket = connect(address)) {
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            Thread dribbler = new Thread(() -> {
-                try {
-                    send(socket, "GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ");
-                    for (int i = 0; i < 50; i++) {
-                        Thread.sleep(100);
-                        send(socket, "a");
-                    }
-                } catch (IOException | InterruptedException ignored) {
-                    // the server closed on us: expected
+    private static String chunkedHead(String path) {
+        return "POST " + path + " HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+    }
+
+    private static String chunk(String data) {
+        return Integer.toHexString(data.length()) + "\r\n" + data + "\r\n";
+    }
+
+    private InetSocketAddress start(Http1Config config) throws Exception {
+        group = new EventLoopGroup(2);
+        group.start();
+        HttpHandler handler = (request, response) -> {
+            String target = request.target();
+            seen.add(target);
+            if (target.equals("/boom")) {
+                throw new IllegalStateException("handler failure with secret details");
+            }
+            if (target.equals("/echo")) {
+                response.body(request.bodyBytes());
+                return;
+            }
+            if (target.startsWith("/big")) {
+                int at = target.indexOf("n=");
+                if (at >= 0) {
+                    response.header("X-Index", target.substring(at + 2));
                 }
-            });
-            dribbler.setDaemon(true);
-            dribbler.start();
-
-            assertEquals(408, read(in).status());
-        }
-    }
-
-    @Test
-    void aSlowButCompleteRequestWithinTheTimeoutIsServed() throws Exception {
-        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofSeconds(2), 100));
-        try (Socket socket = connect(address)) {
-            socket.setTcpNoDelay(true);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, "GET /slow HTTP/1.1\r\n");
-            Thread.sleep(300);
-            send(socket, "Host: a\r\n\r\n");
-            assertEquals("/slow", read(in).bodyText());
-        }
-    }
-
-    @Test
-    void theHeaderTimerIsCancelledWhenTheHeadCompletes() throws Exception {
-        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(300), 100));
-        try (Socket socket = connect(address)) {
-            socket.setTcpNoDelay(true);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            send(socket, "GET /a HTTP/1.1\r\n");
-            Thread.sleep(50);
-            send(socket, "Host: a\r\n\r\n");
-            assertEquals("/a", read(in).bodyText());
-
-            Thread.sleep(600); // well past the header timeout: an idle keep-alive connection is not a slow head
-            send(socket, get("/b"));
-            assertEquals("/b", read(in).bodyText());
-        }
+                response.body(BIG);
+            } else {
+                response.text(target.equals("/") ? "hello\n" : target);
+            }
+        };
+        return group.listen(new InetSocketAddress("127.0.0.1", 0), new Http1ChannelHandler(handler, config));
     }
 
     // ---------------------------------------------------- pipelining and backpressure
@@ -481,5 +371,430 @@ class Http1ChannelHandlerTest {
             }
         }
         assertEquals(requests, seen.size());
+    }
+
+    // ------------------------------------------------------------- request bodies
+
+    @Test
+    void closesAfterTheConfiguredNumberOfRequests() throws Exception {
+        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofSeconds(10), Duration.ofSeconds(30), 3));
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, get("/1"));
+            assertTrue(!read(in).headers().containsKey("connection"));
+            send(socket, get("/2"));
+            assertTrue(!read(in).headers().containsKey("connection"));
+            send(socket, get("/3"));
+            assertEquals("close", read(in).headers().get("connection"));
+            assertClosedByServer(in);
+        }
+    }
+
+    @Test
+    void aHeadThatNeverFinishesGets408() throws Exception {
+        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(400), Duration.ofSeconds(30), 100));
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            long start = System.nanoTime();
+            send(socket, "GET / HTTP/1.1\r\nHo"); // and then silence
+
+            Response response = read(in);
+
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertEquals("HTTP/1.1 408 Request Timeout", response.statusLine());
+            assertTrue(elapsedMillis >= 350, "timed out too early: " + elapsedMillis);
+            assertTrue(elapsedMillis < 3_000, "timed out too late: " + elapsedMillis);
+            assertClosedByServer(in);
+        }
+    }
+
+    @Test
+    void dribblingBytesDoesNotKeepAnUnfinishedHeadAlive() throws Exception {
+        // The core's idle timeout never fires here because bytes keep arriving: only the
+        // header-read timeout stops this attack.
+        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(500), Duration.ofSeconds(30), 100));
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            Thread dribbler = new Thread(() -> {
+                try {
+                    send(socket, "GET / HTTP/1.1\r\nHost: a\r\nX-Slow: ");
+                    for (int i = 0; i < 50; i++) {
+                        Thread.sleep(100);
+                        send(socket, "a");
+                    }
+                } catch (IOException | InterruptedException ignored) {
+                    // the server closed on us: expected
+                }
+            });
+            dribbler.setDaemon(true);
+            dribbler.start();
+
+            assertEquals(408, read(in).status());
+        }
+    }
+
+    @Test
+    void aSlowButCompleteRequestWithinTheTimeoutIsServed() throws Exception {
+        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofSeconds(2), Duration.ofSeconds(30), 100));
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "GET /slow HTTP/1.1\r\n");
+            Thread.sleep(300);
+            send(socket, "Host: a\r\n\r\n");
+            assertEquals("/slow", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void theHeaderTimerIsCancelledWhenTheHeadCompletes() throws Exception {
+        InetSocketAddress address = start(new Http1Config(HttpLimits.DEFAULT, Duration.ofMillis(300), Duration.ofSeconds(30), 100));
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "GET /a HTTP/1.1\r\n");
+            Thread.sleep(50);
+            send(socket, "Host: a\r\n\r\n");
+            assertEquals("/a", read(in).bodyText());
+
+            Thread.sleep(600); // well past the header timeout: an idle keep-alive connection is not a slow head
+            send(socket, get("/b"));
+            assertEquals("/b", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void deliversAContentLengthBodyToTheHandler() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, post("/echo", "hello world"));
+            assertEquals("hello world", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void anEmptyBodyIsDelivered() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, post("/echo", ""));
+            Response response = read(in);
+            assertEquals(200, response.status());
+            assertEquals(0, response.body().length);
+        }
+    }
+
+    @Test
+    void deliversABodyThatArrivesInSeveralPackets() throws Exception {
+        InetSocketAddress address = start();
+        String body = "The quick brown fox jumps over the lazy dog";
+        String request = post("/echo", body);
+        int headLength = request.length() - body.length();
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, request.substring(0, headLength));
+            Thread.sleep(80);
+            send(socket, request.substring(headLength, headLength + 10));
+            Thread.sleep(80);
+            send(socket, request.substring(headLength + 10));
+            assertEquals(body, read(in).bodyText());
+        }
+    }
+
+    @Test
+    void deliversALargeBodyIntact() throws Exception {
+        InetSocketAddress address = start();
+        StringBuilder body = new StringBuilder();
+        for (int i = 0; i < 400_000; i++) {
+            body.append((char) ('a' + i % 26));
+        }
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            Thread writer = new Thread(() -> {
+                try {
+                    send(socket, post("/echo", body.toString()));
+                } catch (IOException ignored) {
+                    // the assertion below reports the failure
+                }
+            });
+            writer.start();
+            assertEquals(body.toString(), read(in).bodyText());
+            writer.join(10_000);
+        }
+    }
+
+    @Test
+    void deliversAChunkedBodyWithTheChunkingRemoved() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, chunkedHead("/echo") + chunk("hello") + chunk(" chunked ") + chunk("world") + "0\r\n\r\n");
+            assertEquals("hello chunked world", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void deliversAChunkedBodySentOneByteAtATime() throws Exception {
+        InetSocketAddress address = start();
+        String request = chunkedHead("/echo") + chunk("slow") + chunk("ly") + "0\r\n\r\n";
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            for (int i = 0; i < request.length(); i++) {
+                send(socket, request.substring(i, i + 1));
+            }
+            assertEquals("slowly", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void aRequestAfterABodyIsParsedNormallyWhetherTheBodyWasChunkedOrNot() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, chunkedHead("/echo") + chunk("one") + "0\r\n\r\n" + post("/echo", "two") + get("/after"));
+            assertEquals("one", read(in).bodyText());
+            assertEquals("two", read(in).bodyText());
+            assertEquals("/after", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void aRequestHiddenInsideABodyIsNeverRun() throws Exception {
+        InetSocketAddress address = start();
+        String hidden = get("/evil");
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, post("/echo", hidden) + get("/after"));
+
+            assertEquals(hidden, read(in).bodyText(), "the body must reach the handler as data");
+            assertEquals("/after", read(in).bodyText());
+        }
+        assertEquals(List.of("/echo", "/after"), seen, "the request hidden in the body must never run");
+    }
+
+    @Test
+    void aRequestHiddenInsideAChunkedBodyIsNeverRun() throws Exception {
+        InetSocketAddress address = start();
+        String hidden = get("/evil");
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, chunkedHead("/echo") + chunk(hidden) + "0\r\n\r\n" + get("/after"));
+
+            assertEquals(hidden, read(in).bodyText());
+            assertEquals("/after", read(in).bodyText());
+        }
+        assertEquals(List.of("/echo", "/after"), seen);
+    }
+
+    // ---------------------------------------------------------------- body limits
+
+    @Test
+    void malformedChunkedBodiesGetAnErrorAndNeverReachTheHandler() throws Exception {
+        InetSocketAddress address = start();
+        String[][] cases = {
+                {"zz\r\nhello\r\n0\r\n\r\n", "400 Bad Request"},
+                {"5;ext=1\r\nhello\r\n0\r\n\r\n", "400 Bad Request"},
+                {"5\r\nhelloXX0\r\n\r\n", "400 Bad Request"},
+                {"0\r\nX-Trailer: y\r\n\r\n", "400 Bad Request"},
+                {"ffffffffffffffff\r\n", "413 Content Too Large"},
+        };
+        for (String[] c : cases) {
+            try (Socket socket = connect(address)) {
+                InputStream in = new BufferedInputStream(socket.getInputStream());
+                send(socket, chunkedHead("/echo") + c[0]);
+
+                Response response = read(in);
+
+                assertEquals("HTTP/1.1 " + c[1], response.statusLine(), "for body " + c[0].replace("\r\n", "|"));
+                assertEquals("close", response.headers().get("connection"));
+                assertClosedByServer(in);
+            }
+        }
+        assertEquals(List.of(), seen, "a malformed body must never reach the handler");
+    }
+
+    @Test
+    void aChunkedBodyOverTheLimitGets413() throws Exception {
+        InetSocketAddress address = start(SMALL_BODIES);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, chunkedHead("/echo") + chunk("x".repeat(600)) + chunk("x".repeat(600)) + "0\r\n\r\n");
+
+            assertEquals("HTTP/1.1 413 Content Too Large", read(in).statusLine());
+            assertClosedByServer(in);
+        }
+        assertEquals(List.of(), seen);
+    }
+
+    @Test
+    void aBodyExactlyAtTheLimitIsAccepted() throws Exception {
+        InetSocketAddress address = start(SMALL_BODIES);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, post("/echo", "y".repeat(1_000)));
+            assertEquals(1_000, read(in).body().length);
+        }
+    }
+
+    // -------------------------------------------------------------- Expect: 100-continue
+
+    @Test
+    void aDeclaredBodyOverTheLimitIsRefusedWithoutReadingIt() throws Exception {
+        InetSocketAddress address = start(SMALL_BODIES);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 1001\r\n\r\n"); // no body follows
+
+            assertEquals("HTTP/1.1 413 Content Too Large", read(in).statusLine());
+            assertClosedByServer(in);
+        }
+    }
+
+    @Test
+    void answers100ContinueAndThenReadsTheBody() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n");
+
+            Response interim = read(in, false);
+            assertEquals("HTTP/1.1 100 Continue", interim.statusLine());
+
+            send(socket, "hello");
+            Response response = read(in);
+            assertEquals(200, response.status());
+            assertEquals("hello", response.bodyText());
+        }
+    }
+
+    @Test
+    void answers100ContinueForChunkedBodiesToo() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
+            assertEquals("HTTP/1.1 100 Continue", read(in, false).statusLine());
+            send(socket, chunk("data") + "0\r\n\r\n");
+            assertEquals("data", read(in).bodyText());
+        }
+    }
+
+    @Test
+    void doesNotSend100ContinueWhenTheBodyHasAlreadyArrived() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhello");
+
+            Response response = read(in);
+
+            assertEquals("HTTP/1.1 200 OK", response.statusLine(), "the first thing sent must be the final response");
+            assertEquals("hello", response.bodyText());
+        }
+    }
+
+    @Test
+    void doesNotSend100ContinueWhenPartOfTheBodyHasAlreadyArrived() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\nhe");
+            Thread.sleep(100);
+            send(socket, "llo");
+
+            Response response = read(in);
+
+            assertEquals("HTTP/1.1 200 OK", response.statusLine(), "the client is already sending: no interim response");
+            assertEquals("hello", response.bodyText());
+        }
+    }
+
+    @Test
+    void anUnknownExpectationGets417() throws Exception {
+        InetSocketAddress address = start();
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: 200-ok\r\n\r\n");
+            assertEquals("HTTP/1.1 417 Expectation Failed", read(in).statusLine());
+            assertClosedByServer(in);
+        }
+    }
+
+    // ----------------------------------------------------------- body-read timeout
+
+    @Test
+    void anOversizedBodyIsRefusedInsteadOfInvitedWith100Continue() throws Exception {
+        InetSocketAddress address = start(SMALL_BODIES);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 999999\r\nExpect: 100-continue\r\n\r\n");
+
+            Response response = read(in);
+
+            assertEquals("HTTP/1.1 413 Content Too Large", response.statusLine(), "the client must never be told to send it");
+        }
+    }
+
+    @Test
+    void aBodyThatStopsArrivingGets408() throws Exception {
+        InetSocketAddress address = start(QUICK_BODY_TIMEOUT);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            long start = System.nanoTime();
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc"); // 7 bytes never come
+
+            Response response = read(in);
+
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertEquals("HTTP/1.1 408 Request Timeout", response.statusLine());
+            assertTrue(elapsedMillis >= 450 && elapsedMillis < 3_000, "timed out after " + elapsedMillis + " ms");
+            assertClosedByServer(in);
+        }
+        assertEquals(List.of(), seen, "an incomplete request must never reach the handler");
+    }
+
+    @Test
+    void aBodyDribbledInSlowlyStillTimesOut() throws Exception {
+        // Each byte arrives well inside any "inactivity" window, so only a total deadline stops this.
+        InetSocketAddress address = start(QUICK_BODY_TIMEOUT);
+        try (Socket socket = connect(address)) {
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            Thread dribbler = new Thread(() -> {
+                try {
+                    send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n");
+                    for (int i = 0; i < 50; i++) {
+                        Thread.sleep(100);
+                        send(socket, "a");
+                    }
+                } catch (IOException | InterruptedException ignored) {
+                    // the server closed on us: expected
+                }
+            });
+            dribbler.setDaemon(true);
+            dribbler.start();
+
+            assertEquals(408, read(in).status());
+        }
+    }
+
+    @Test
+    void aBodyThatCompletesInTimeIsServedAndTheTimerDoesNotLingerOnTheConnection() throws Exception {
+        InetSocketAddress address = start(QUICK_BODY_TIMEOUT);
+        try (Socket socket = connect(address)) {
+            socket.setTcpNoDelay(true);
+            InputStream in = new BufferedInputStream(socket.getInputStream());
+            send(socket, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nabc");
+            Thread.sleep(150);
+            send(socket, "def");
+            assertEquals("abcdef", read(in).bodyText());
+
+            Thread.sleep(800); // well past the body timeout: an idle connection is not a slow body
+            send(socket, get("/later"));
+            assertEquals("/later", read(in).bodyText());
+        }
     }
 }

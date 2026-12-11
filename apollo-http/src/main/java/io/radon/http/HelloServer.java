@@ -21,6 +21,7 @@ public final class HelloServer {
         Http1ChannelHandler http = new Http1ChannelHandler((request, response) -> {
             switch (request.target()) {
                 case "/" -> response.text("Hello from Apollo\n");
+                case "/echo" -> response.contentType("application/octet-stream").body(request.bodyBytes());
                 case "/json" -> response.contentType("application/json").body("{\"hello\":\"apollo\"}".getBytes());
                 default -> response.status(404).text("Not Found\n");
             }
